@@ -1,0 +1,407 @@
+//! Wavedrift: two oscillators scan through a sound. Slow, they drag through
+//! it like a scratched record; fast, they become tones shaped by it.
+
+use nih_plug::prelude::*;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+mod builtins;
+mod compat;
+mod editor;
+mod params;
+mod sample;
+mod voice;
+
+use params::{OscParams, Poles, Source, VoiceMode, WdParams};
+use sample::{Sample, SampleSlot};
+use voice::{EnvSettings, OscSettings, Settings, Voice};
+
+const NUM_VOICES: usize = 16;
+const STACK: usize = 16;
+
+pub struct Wavedrift {
+    params: Arc<WdParams>,
+    slot: Arc<SampleSlot>,
+    sample_name: Arc<parking_lot::RwLock<String>>,
+    /// Set by the loader when a file has loaded, so the window can switch
+    /// Source to "Your Sample".
+    loaded_flag: Arc<std::sync::atomic::AtomicBool>,
+    builtins: Vec<Arc<Sample>>,
+    user: Arc<Sample>,
+    voices: Vec<Voice>,
+    sr: f32,
+    note_counter: u64,
+    last_note: Option<f32>,
+    /// Held notes in mono mode, most recent last.
+    held: [u8; STACK],
+    held_len: usize,
+}
+
+impl Default for Wavedrift {
+    fn default() -> Self {
+        Self {
+            params: Arc::new(WdParams::default()),
+            slot: Arc::new(SampleSlot::default()),
+            sample_name: Arc::new(parking_lot::RwLock::new(String::new())),
+            loaded_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            builtins: Vec::new(),
+            user: Arc::new(Sample::empty()),
+            voices: (0..NUM_VOICES).map(|i| Voice::new(0x9E37_79B9u32.wrapping_mul(i as u32 + 1))).collect(),
+            sr: 44100.0,
+            note_counter: 0,
+            last_note: None,
+            held: [0; STACK],
+            held_len: 0,
+        }
+    }
+}
+
+fn osc_settings(p: &OscParams) -> OscSettings {
+    OscSettings {
+        mode: p.mode.value(),
+        ratio: 2f32.powf(p.octave.value() as f32 + p.fine.value() / 12.0),
+        window_ms: p.window.value(),
+        shape: p.shape.value(),
+        position: p.position.value(),
+        drift: p.drift.value(),
+        level: p.level.value(),
+    }
+}
+
+impl Wavedrift {
+    fn settings(&self) -> Settings {
+        let p = &self.params;
+        let sr = self.sr;
+        let res = p.resonance.value();
+        let peak = 0.7 + res * res * 18.0;
+        let (stages, q) = match p.poles.value() {
+            Poles::Two => (1, [peak, 0.0, 0.0, 0.0]),
+            Poles::Four => (2, [0.541, peak.max(1.307), 0.0, 0.0]),
+            Poles::Eight => (4, [0.510, 0.601, 0.900, peak.max(2.563)]),
+        };
+        Settings {
+            sr,
+            osc: [osc_settings(&p.osc_a), osc_settings(&p.osc_b)],
+            ring: p.ring.value(),
+            feedback: p.feedback.value(),
+            width: p.width.value(),
+            glide_samples: p.glide.value() * 0.001 * sr,
+            stages,
+            q,
+            cutoff: p.cutoff.value(),
+            filter_env: p.filter_env.value(),
+            filter_key: p.filter_key.value(),
+            filter_vel: p.filter_vel.value(),
+            fenv: EnvSettings::new(sr, p.f_attack.value(), p.f_decay.value(), p.f_sustain.value(), p.f_release.value()),
+            aenv: EnvSettings::new(sr, p.attack.value(), p.decay.value(), p.sustain.value(), p.release.value()),
+        }
+    }
+
+    fn pick_voice(&self) -> usize {
+        self.voices
+            .iter()
+            .position(|v| !v.is_active())
+            .or_else(|| {
+                self.voices.iter().enumerate().filter(|(_, v)| v.is_releasing()).min_by_key(|(_, v)| v.age).map(|(i, _)| i)
+            })
+            .unwrap_or_else(|| self.voices.iter().enumerate().min_by_key(|(_, v)| v.age).map(|(i, _)| i).unwrap_or(0))
+    }
+
+    fn note_on(&mut self, note: u8, velocity: f32, s: &Settings) {
+        self.note_counter += 1;
+        let from = self.last_note.unwrap_or(note as f32);
+        self.last_note = Some(note as f32);
+
+        match self.params.voice_mode.value() {
+            VoiceMode::Poly => {
+                let i = self.pick_voice();
+                self.voices[i].trigger(note, velocity, self.note_counter, from, s);
+            }
+            VoiceMode::Mono => {
+                // Remember the held note (drop the oldest if the stack is full).
+                if self.held_len == STACK {
+                    self.held.copy_within(1.., 0);
+                    self.held_len -= 1;
+                }
+                self.held[self.held_len] = note;
+                self.held_len += 1;
+
+                let v = &mut self.voices[0];
+                if v.is_active() && !v.is_releasing() {
+                    v.set_target(note, s); // legato: glide, don't retrigger
+                } else {
+                    v.trigger(note, velocity, self.note_counter, from, s);
+                }
+            }
+        }
+    }
+
+    fn note_off(&mut self, note: u8, s: &Settings) {
+        match self.params.voice_mode.value() {
+            VoiceMode::Poly => self
+                .voices
+                .iter_mut()
+                .filter(|v| v.note == note && v.is_active() && !v.is_releasing())
+                .for_each(Voice::release),
+            VoiceMode::Mono => {
+                if let Some(i) = self.held[..self.held_len].iter().position(|&n| n == note) {
+                    self.held.copy_within(i + 1..self.held_len, i);
+                    self.held_len -= 1;
+                }
+                let v = &mut self.voices[0];
+                if self.held_len == 0 {
+                    v.release();
+                } else if v.note == note {
+                    // Fall back to the most recent note still held.
+                    let back = self.held[self.held_len - 1];
+                    v.set_target(back, s);
+                    self.last_note = Some(back as f32);
+                }
+            }
+        }
+    }
+}
+
+impl Plugin for Wavedrift {
+    const NAME: &'static str = "Wavedrift";
+    const VENDOR: &'static str = "Personal";
+    const URL: &'static str = "";
+    const EMAIL: &'static str = "";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
+        main_input_channels: None,
+        main_output_channels: NonZeroU32::new(2),
+        ..AudioIOLayout::const_default()
+    }];
+
+    const MIDI_INPUT: MidiConfig = MidiConfig::Basic;
+    const SAMPLE_ACCURATE_AUTOMATION: bool = false;
+
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+        editor::create(self.params.clone(), self.slot.clone(), self.sample_name.clone(), self.loaded_flag.clone())
+    }
+
+    fn initialize(
+        &mut self,
+        _layout: &AudioIOLayout,
+        buffer_config: &BufferConfig,
+        _context: &mut impl InitContext<Self>,
+    ) -> bool {
+        self.sr = buffer_config.sample_rate;
+        if self.builtins.is_empty() {
+            self.builtins = builtins::all().into_iter().map(Arc::new).collect();
+        }
+
+        let saved = self.params.sample_path.read().map(|p| p.clone()).unwrap_or_default();
+        if !saved.is_empty() && self.user.path != saved {
+            match Sample::load(std::path::Path::new(&saved)) {
+                Ok(s) => {
+                    *self.sample_name.write() = s.name.clone();
+                    self.user = Arc::new(s);
+                }
+                Err(e) => {
+                    nih_log!("could not reload {saved}: {e}");
+                    *self.sample_name.write() =
+                        format!("Couldn't find {}", saved.rsplit('/').next().unwrap_or(""));
+                }
+            }
+        }
+        true
+    }
+
+    fn reset(&mut self) {
+        self.voices.iter_mut().for_each(Voice::kill);
+        self.held_len = 0;
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        _aux: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        self.slot.take_into(&mut self.user);
+        let s = self.settings();
+
+        let mut next_event = context.next_event();
+        for (i, mut frame_out) in buffer.iter_samples().enumerate() {
+            while let Some(event) = next_event {
+                if event.timing() > i as u32 {
+                    break;
+                }
+                match event {
+                    NoteEvent::NoteOn { note, velocity, .. } => self.note_on(note, velocity, &s),
+                    NoteEvent::NoteOff { note, .. } => self.note_off(note, &s),
+                    NoteEvent::Choke { note, .. } => {
+                        self.voices.iter_mut().filter(|v| v.note == note).for_each(Voice::kill)
+                    }
+                    _ => {}
+                }
+                next_event = context.next_event();
+            }
+
+            let src: &Sample = match self.params.source.value() {
+                Source::User if self.user.len() > 2 => &self.user,
+                Source::User => &self.builtins[0],
+                other => &self.builtins[other as usize],
+            };
+
+            let mut frame = [0.0f32; 2];
+            for v in self.voices.iter_mut().filter(|v| v.is_active()) {
+                v.render(&s, src, &mut frame);
+            }
+            let gain = self.params.gain.smoothed.next();
+            for (ch, out) in frame_out.iter_mut().enumerate() {
+                *out = frame[ch.min(1)] * gain;
+            }
+        }
+        ProcessStatus::Normal
+    }
+}
+
+impl ClapPlugin for Wavedrift {
+    const CLAP_ID: &'static str = "personal.wavedrift";
+    const CLAP_DESCRIPTION: Option<&'static str> =
+        Some("Wave-scanning synth: two oscillators drift through a sound");
+    const CLAP_MANUAL_URL: Option<&'static str> = None;
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_FEATURES: &'static [ClapFeature] =
+        &[ClapFeature::Instrument, ClapFeature::Synthesizer, ClapFeature::Sampler, ClapFeature::Stereo];
+}
+
+impl Vst3Plugin for Wavedrift {
+    const VST3_CLASS_ID: [u8; 16] = *b"WavedriftPersnl1";
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =
+        &[Vst3SubCategory::Instrument, Vst3SubCategory::Synth, Vst3SubCategory::Sampler];
+}
+
+nih_export_clap!(Wavedrift);
+nih_export_vst3!(Wavedrift);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use params::{OscMode, Shape};
+
+    fn plugin() -> Wavedrift {
+        let mut w = Wavedrift::default();
+        w.sr = 48000.0;
+        w.builtins = builtins::all().into_iter().map(Arc::new).collect();
+        w
+    }
+
+    /// Plays `notes` for 3 s, releases, renders 5 s more (long release tails). Returns stereo output.
+    fn play(w: &mut Wavedrift, s: &Settings, src: usize, notes: &[u8]) -> Vec<f32> {
+        for &n in notes {
+            w.note_on(n, 0.9, s);
+        }
+        let src = w.builtins[src].clone();
+        let mut out = Vec::new();
+        for i in 0..(48000 * 8) {
+            if i == 48000 * 3 {
+                for &n in notes {
+                    w.note_off(n, s);
+                }
+            }
+            let mut f = [0.0f32; 2];
+            for v in w.voices.iter_mut() {
+                v.render(s, &src, &mut f);
+            }
+            out.push(f[0] * 0.5);
+            out.push(f[1] * 0.5);
+        }
+        out
+    }
+
+    fn check(label: &str, out: &[f32]) -> (f32, f32) {
+        assert!(out.iter().all(|v| v.is_finite()), "{label}: NaN/inf");
+        let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let rms = (out.iter().map(|v| v * v).sum::<f32>() / out.len() as f32).sqrt();
+        println!("{label:<34} peak {peak:.3}  rms {rms:.4}");
+        assert!(rms > 0.005, "{label}: too quiet");
+        assert!(peak < 1.0, "{label}: clipping");
+        (peak, rms)
+    }
+
+    fn save(name: &str, out: &[f32]) {
+        if let Ok(dir) = std::env::var("WD_RENDER") {
+            let spec = hound::WavSpec { channels: 2, sample_rate: 48000, bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float };
+            let mut wr = hound::WavWriter::create(format!("{dir}/{name}.wav"), spec).unwrap();
+            out.iter().for_each(|v| wr.write_sample(*v).unwrap());
+            wr.finalize().unwrap();
+        }
+    }
+
+    #[test]
+    fn every_source_poly_chord() {
+        for (i, name) in ["vowels", "glass", "swarm", "noise-wash", "grit"].iter().enumerate() {
+            let mut w = plugin();
+            let s = w.settings();
+            let out = play(&mut w, &s, i, &[48, 55, 60, 64]);
+            check(&format!("poly chord / {name}"), &out);
+            assert_eq!(w.voices.iter().filter(|v| v.is_active()).count(), 0, "{name}: voices didn't finish");
+            save(&format!("pad-{name}"), &out);
+        }
+    }
+
+    #[test]
+    fn mono_bass_with_glide_and_extremes() {
+        let mut w = plugin();
+        let mut s = w.settings();
+        // Bass-ish: steep filter, envelope, max resonance, heavy feedback & ring mod.
+        s.stages = 4;
+        s.q = [0.510, 0.601, 0.900, 0.7 + 18.0];
+        s.cutoff = 200.0;
+        s.filter_env = 0.8;
+        s.feedback = 1.0;
+        s.ring = 1.0;
+        s.glide_samples = 0.15 * 48000.0;
+        s.osc[0].octave_down();
+        // Mono mode is a param; drive the voice directly the same way mono does.
+        w.voices[0].trigger(36, 0.9, 1, 36.0, &s);
+        let src = w.builtins[4].clone();
+        let mut out = Vec::new();
+        for i in 0..(48000 * 3) {
+            if i == 24000 { w.voices[0].set_target(43, &s); } // legato slide up
+            if i == 48000 { w.voices[0].set_target(31, &s); }
+            if i == 96000 { w.voices[0].release(); }
+            let mut f = [0.0f32; 2];
+            w.voices[0].render(&s, &src, &mut f);
+            out.push(f[0] * 0.5);
+            out.push(f[1] * 0.5);
+        }
+        check("mono bass, extremes", &out);
+        save("bass-grit", &out);
+    }
+
+    #[test]
+    fn scratch_mode_every_shape() {
+        for shape in [Shape::Smooth, Shape::Forward, Shape::BackForth] {
+            let mut w = plugin();
+            let mut s = w.settings();
+            for o in s.osc.iter_mut() {
+                o.mode = OscMode::Scratch;
+                o.window_ms = 800.0;
+                o.shape = shape;
+            }
+            s.aenv = EnvSettings::new(48000.0, 5.0, 100.0, 1.0, 500.0);
+            let out = play(&mut w, &s, 0, &[60]);
+            let label = match shape { Shape::Smooth => "smooth", Shape::Forward => "forward", Shape::BackForth => "back-forth" };
+            check(&format!("scratch / {label}"), &out);
+            save(&format!("scratch-{label}"), &out);
+        }
+    }
+
+    impl OscSettings {
+        fn octave_down(&mut self) { self.ratio *= 0.5; }
+    }
+}
