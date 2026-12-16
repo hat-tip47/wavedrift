@@ -11,6 +11,7 @@ pub struct OscSettings {
     /// 2^(octave + fine/12).
     pub ratio: f32,
     pub window_ms: f32,
+    pub tone_window: f32,
     pub shape: Shape,
     pub position: f32,
     /// Fraction of the sound per second (bipolar).
@@ -140,13 +141,19 @@ impl Osc {
     #[inline]
     fn render(&mut self, s: &OscSettings, pitch: f32, pm: f64, src: &Sample, sr: f32) -> f32 {
         let n = src.len() as f64;
-        let window = ((s.window_ms * 0.001 * src.sample_rate) as f64).clamp(1.0, n);
         let freq = match s.mode {
             OscMode::Tone => 440.0 * 2f32.powf((pitch - 69.0) / 12.0) * s.ratio,
             // Slow back-and-forth: 1 Hz at middle C, octave knob scales it,
             // higher notes scrub faster.
             OscMode::Scratch => s.ratio * 2f32.powf((pitch - 60.0) / 12.0),
         };
+        let window = match s.mode {
+            // Tone: the window is a number of note cycles long, so at 1x the
+            // sample plays at its own speed and keeps its natural tone at any pitch.
+            OscMode::Tone => s.tone_window as f64 * src.sample_rate as f64 / freq as f64,
+            OscMode::Scratch => (s.window_ms * 0.001 * src.sample_rate) as f64,
+        }
+        .clamp(1.0, n);
         let dphase = freq as f64 / sr as f64;
 
         // How fast we race through the source decides which smoothed copy to read.

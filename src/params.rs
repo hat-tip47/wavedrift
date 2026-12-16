@@ -59,6 +59,9 @@ pub struct OscParams {
     pub fine: FloatParam,
     #[id = "window"]
     pub window: FloatParam,
+    /// Tone mode window, in cycles of the note: 1x = the sample's natural tone.
+    #[id = "twin"]
+    pub tone_window: FloatParam,
     #[id = "shape"]
     pub shape: EnumParam<Shape>,
     #[id = "pos"]
@@ -78,7 +81,13 @@ impl OscParams {
             fine: FloatParam::new(n("Fine"), fine, FloatRange::Linear { min: -12.0, max: 12.0 })
                 .with_step_size(0.01)
                 .with_unit(" st"),
-            window: time_param(&n("Window"), 0.5, 2000.0, window),
+            window: time_param(&n("Scratch Window"), 5.0, 4000.0, window),
+            tone_window: FloatParam::new(
+                n("Tone Window"),
+                1.0,
+                FloatRange::Skewed { min: 0.25, max: 32.0, factor: FloatRange::skew_factor(-2.0) },
+            )
+            .with_value_to_string(Arc::new(|v| format!("{v:.2}x"))),
             shape: EnumParam::new(n("Shape"), Shape::Smooth),
             position: percent(&n("Scan Position"), position),
             drift: FloatParam::new(
@@ -185,8 +194,8 @@ impl Default for WdParams {
             sample_path: Arc::new(RwLock::new(String::new())),
 
             source: EnumParam::new("Source", Source::Vowels),
-            osc_a: OscParams::new("A", 0.0, 20.0, 0.2, 0.03, 0.8),
-            osc_b: OscParams::new("B", 0.07, 35.0, 0.6, -0.02, 0.6),
+            osc_a: OscParams::new("A", 0.0, 600.0, 0.2, 0.03, 0.8),
+            osc_b: OscParams::new("B", 0.07, 900.0, 0.6, -0.02, 0.6),
 
             ring: percent("Ring Mod", 0.0),
             feedback: percent("Feedback", 0.0),

@@ -61,6 +61,7 @@ fn osc_settings(p: &OscParams) -> OscSettings {
         mode: p.mode.value(),
         ratio: 2f32.powf(p.octave.value() as f32 + p.fine.value() / 12.0),
         window_ms: p.window.value(),
+        tone_window: p.tone_window.value(),
         shape: p.shape.value(),
         position: p.position.value(),
         drift: p.drift.value(),

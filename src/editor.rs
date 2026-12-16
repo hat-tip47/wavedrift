@@ -26,7 +26,7 @@ macro_rules! rows {
 fn osc_section(ui: &mut egui::Ui, setter: &ParamSetter, title: &str, o: &OscParams) {
     ui.add_space(6.0);
     ui.strong(title);
-    rows!(ui, setter, title, [&o.mode, &o.octave, &o.fine, &o.window, &o.shape, &o.position, &o.drift, &o.level]);
+    rows!(ui, setter, title, [&o.mode, &o.octave, &o.fine, &o.tone_window, &o.window, &o.shape, &o.position, &o.drift, &o.level]);
 }
 
 pub fn create(
