@@ -13,7 +13,7 @@ mod params;
 mod sample;
 mod voice;
 
-use params::{OscParams, Poles, Source, VoiceMode, WdParams};
+use params::{OscParams, Poles, ScanMode, Source, VoiceMode, WdParams};
 use sample::{Sample, SampleSlot};
 use voice::{EnvSettings, OscSettings, Settings, Voice};
 
@@ -37,6 +37,10 @@ pub struct Wavedrift {
     /// Held notes in mono mode, most recent last.
     held: [u8; STACK],
     held_len: usize,
+    /// Points mode: where the scan is gliding from and to (0..1), and progress.
+    pt_from: f32,
+    pt_to: f32,
+    pt_elapsed: f32,
 }
 
 impl Default for Wavedrift {
@@ -55,6 +59,9 @@ impl Default for Wavedrift {
             last_note: None,
             held: [0; STACK],
             held_len: 0,
+            pt_from: 0.0,
+            pt_to: 0.0,
+            pt_elapsed: f32::INFINITY,
         }
     }
 }
@@ -94,6 +101,7 @@ impl Wavedrift {
                 jitter_rate: p.jitter_rate.value(),
                 glide_s: p.scan_glide.value() * 0.001,
                 curve: p.scan_curve.value(),
+                point_seg: 1.0 / p.points.value() as f32,
             },
             ring: p.ring.value(),
             feedback: p.feedback.value(),
@@ -135,6 +143,28 @@ impl Wavedrift {
             rev_damp_hz: p.rev_damp.value(),
             rev_mix: p.rev_mix.value(),
         }
+    }
+
+    /// Points mode: the scan point for this sample, gliding on jumps.
+    fn next_point_base(&mut self) -> Option<f32> {
+        let p = &self.params;
+        if p.scan_mode.value() != ScanMode::Points {
+            return None;
+        }
+        let points = p.points.value();
+        let target = (p.point.value().min(points) - 1) as f32 / points as f32;
+        let glide = p.point_glide.value() * 0.001;
+        let t = if glide > 0.0 { (self.pt_elapsed / glide).min(1.0) } else { 1.0 };
+        let current = self.pt_from + (self.pt_to - self.pt_from) * voice::shape_curve(t, p.scan_curve.value());
+        if target != self.pt_to {
+            // A new point was chosen: glide from wherever we are now.
+            self.pt_from = if self.pt_elapsed.is_finite() { current } else { target };
+            self.pt_to = target;
+            self.pt_elapsed = 0.0;
+            return Some(self.pt_from);
+        }
+        self.pt_elapsed += 1.0 / self.sr;
+        Some(current)
     }
 
     fn pick_voice(&self) -> usize {
@@ -293,15 +323,15 @@ impl Plugin for Wavedrift {
                 next_event = context.next_event();
             }
 
+            let point_base = self.next_point_base();
             let src: &Sample = match self.params.source.value() {
                 Source::User if self.user.len() > 2 => &self.user,
                 Source::User => &self.builtins[0],
                 other => &self.builtins[other as usize],
             };
-
             let mut frame = [0.0f32; 2];
             for v in self.voices.iter_mut().filter(|v| v.is_active()) {
-                v.render(&s, src, &mut frame);
+                v.render(&s, point_base, src, &mut frame);
             }
             let (l, r) = self.fx.process(frame[0], frame[1], &fxs);
             let gain = self.params.gain.smoothed.next();
@@ -360,7 +390,7 @@ mod tests {
             }
             let mut f = [0.0f32; 2];
             for v in w.voices.iter_mut() {
-                v.render(s, &src, &mut f);
+                v.render(s, None, &src, &mut f);
             }
             out.push(f[0] * 0.5);
             out.push(f[1] * 0.5);
@@ -422,7 +452,7 @@ mod tests {
             if i == 48000 { w.voices[0].set_target(31, &s); }
             if i == 96000 { w.voices[0].release(); }
             let mut f = [0.0f32; 2];
-            w.voices[0].render(&s, &src, &mut f);
+            w.voices[0].render(&s, None, &src, &mut f);
             out.push(f[0] * 0.5);
             out.push(f[1] * 0.5);
         }
@@ -536,6 +566,47 @@ mod tests {
         let mut chain = fx::FxChain::new(48000.0);
         let out = run_fx(&mut chain, &fx_all_on(&w), &dry, 4.0);
         save("with-effects", &out);
+    }
+
+    /// Points mode: different points must sound different, and jumping
+    /// mid-note (8 jumps in 2 s) must stay clean.
+    #[test]
+    fn scan_points_jump() {
+        let render_at = |bases: &dyn Fn(usize) -> f32| {
+            let mut w = plugin();
+            let s = w.settings();
+            w.note_on(60, 0.9, &s);
+            let src = w.builtins[0].clone(); // Vowels: changes vowel along its length
+            let mut out = Vec::new();
+            for i in 0..96000 {
+                let mut f = [0.0f32; 2];
+                for v in w.voices.iter_mut() {
+                    v.render(&s, Some(bases(i)), &src, &mut f);
+                }
+                out.push(f[0]);
+            }
+            out
+        };
+        // Brightness proxy: average size of sample-to-sample change vs level.
+        let bright = |x: &[f32]| {
+            let d: f32 = x.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
+            let a: f32 = x.iter().map(|v| v.abs()).sum();
+            d / a.max(1e-9)
+        };
+        let p1 = render_at(&|_| 0.0 / 8.0);
+        let p3 = render_at(&|_| 2.0 / 8.0);
+        let p6 = render_at(&|_| 5.0 / 8.0);
+        let (b1, b3, b6) = (bright(&p1[48000..]), bright(&p3[48000..]), bright(&p6[48000..]));
+        println!("brightness at point 1: {b1:.4}, point 3: {b3:.4}, point 6: {b6:.4}");
+        let spread = b1.max(b3).max(b6) / b1.min(b3).min(b6);
+        assert!(spread > 1.15, "points sound too alike ({spread:.2}x)");
+
+        let jumpy = render_at(&|i| ((i / 12000) % 8) as f32 / 8.0);
+        assert!(jumpy.iter().all(|v| v.is_finite()));
+        let peak = jumpy.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        println!("8 jumps in 2 s: peak {peak:.3}");
+        assert!(peak < 1.0);
+        save("points-jumping", &jumpy.iter().flat_map(|v| [*v * 0.5, *v * 0.5]).collect::<Vec<_>>());
     }
 
     impl OscSettings {

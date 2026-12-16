@@ -34,6 +34,14 @@ pub enum Shape {
 }
 
 #[derive(Enum, PartialEq, Eq, Clone, Copy)]
+pub enum ScanMode {
+    /// Each note glides from Scan Position to Scan Target.
+    Glide,
+    /// The sound is divided into points; jump between them.
+    Points,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy)]
 pub enum VoiceMode {
     Poly,
     Mono,
@@ -159,6 +167,15 @@ pub struct WdParams {
     pub osc_a: OscParams,
     #[nested(id_prefix = "b", group = "Oscillator B")]
     pub osc_b: OscParams,
+
+    #[id = "scanmode"]
+    pub scan_mode: EnumParam<ScanMode>,
+    #[id = "points"]
+    pub points: IntParam,
+    #[id = "point"]
+    pub point: IntParam,
+    #[id = "ptglide"]
+    pub point_glide: FloatParam,
 
     #[id = "heads"]
     pub heads: IntParam,
@@ -290,6 +307,11 @@ impl Default for WdParams {
             source: EnumParam::new("Source", Source::Vowels),
             osc_a: OscParams::new("A", 0.0, 600.0, 0.1, 0.55, 0.005, 0.8),
             osc_b: OscParams::new("B", 0.07, 900.0, 0.7, 0.35, -0.005, 0.6),
+
+            scan_mode: EnumParam::new("Scan Mode", ScanMode::Glide),
+            points: IntParam::new("Points", 8, IntRange::Linear { min: 2, max: 32 }),
+            point: IntParam::new("Point", 1, IntRange::Linear { min: 1, max: 32 }),
+            point_glide: time_param("Jump Glide", 0.0, 10000.0, 0.0),
 
             heads: IntParam::new("Read Heads", 3, IntRange::Linear { min: 1, max: 8 }),
             spray: percent("Spray", 0.25),

@@ -139,6 +139,16 @@ pub struct GrainSettings {
     pub jitter_rate: f32,
     pub glide_s: f32,
     pub curve: f32,
+    /// Width of one point's segment (1 / number of points).
+    pub point_seg: f32,
+}
+
+/// Eases a 0..1 progress value. curve > 0 slows into the end ("ease in"),
+/// curve < 0 speeds into it ("slam").
+#[inline]
+pub fn shape_curve(t: f32, curve: f32) -> f32 {
+    let e = 2f32.powf(curve * 2.0);
+    if curve >= 0.0 { 1.0 - (1.0 - t).powf(e) } else { t.powf(1.0 / e) }
 }
 
 /// Folds any position back into 0..1 by bouncing off the ends.
@@ -198,6 +208,7 @@ impl Osc {
         s: &OscSettings,
         g: &GrainSettings,
         elapsed: f32,
+        point_base: Option<f32>,
         pitch: f32,
         pm: f64,
         src: &Sample,
@@ -223,11 +234,16 @@ impl Osc {
         let speed = window * dphase * if s.shape == Shape::BackForth { 2.0 } else { 1.0 };
         let level = if speed > 1.0 { speed.log2() as usize } else { 0 };
 
-        // Scan glide: from Position to Target, then hold.
-        let t = if g.glide_s > 0.0 { (elapsed / g.glide_s).min(1.0) } else { 1.0 };
-        let e = 2f32.powf(g.curve * 2.0);
-        let shaped = if g.curve >= 0.0 { 1.0 - (1.0 - t).powf(e) } else { t.powf(1.0 / e) };
-        let base = s.position + (s.target - s.position) * shaped;
+        let base = match point_base {
+            // Points mode: sit at the current point; Scan Position is a fine
+            // offset within that point's segment.
+            Some(pb) => pb + s.position * g.point_seg,
+            // Glide mode: from Position to Target, then hold.
+            None => {
+                let t = if g.glide_s > 0.0 { (elapsed / g.glide_s).min(1.0) } else { 1.0 };
+                s.position + (s.target - s.position) * shape_curve(t, g.curve)
+            }
+        };
 
         // Jitter: a wandering random offset that keeps a frozen spot alive.
         self.jit_timer -= 1.0;
@@ -357,7 +373,7 @@ impl Voice {
     }
 
     #[inline]
-    pub fn render(&mut self, s: &Settings, src: &Sample, out: &mut [f32; 2]) {
+    pub fn render(&mut self, s: &Settings, point_base: Option<f32>, src: &Sample, out: &mut [f32; 2]) {
         if !self.is_active() {
             return;
         }
@@ -373,8 +389,8 @@ impl Voice {
 
         // Feedback bends both oscillators' read position by the last output.
         let pm = (s.feedback * s.feedback * self.prev_out * 0.5) as f64;
-        let a_raw = self.osc[0].render(&s.osc[0], &s.grain, self.elapsed, self.pitch, pm, src, s.sr);
-        let b_raw = self.osc[1].render(&s.osc[1], &s.grain, self.elapsed, self.pitch, pm, src, s.sr);
+        let a_raw = self.osc[0].render(&s.osc[0], &s.grain, self.elapsed, point_base, self.pitch, pm, src, s.sr);
+        let b_raw = self.osc[1].render(&s.osc[1], &s.grain, self.elapsed, point_base, self.pitch, pm, src, s.sr);
         self.elapsed += 1.0 / s.sr;
         let a = a_raw * ((1.0 - s.ring) + s.ring * b_raw * 1.5) * s.osc[0].level;
         let b = b_raw * s.osc[1].level;

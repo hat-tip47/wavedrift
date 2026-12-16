@@ -1,7 +1,7 @@
 //! Stage 1 window: plain sliders in two columns. A designed interface comes
 //! in stage 4.
 
-use crate::params::{OscParams, Source, WdParams};
+use crate::params::{OscParams, ScanMode, Source, WdParams};
 use crate::sample::{Sample, SampleSlot};
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, egui, widgets::ParamSlider};
@@ -77,6 +77,31 @@ pub fn create(
                         rows!(&mut cols[0], setter, "mix", [&p.ring, &p.feedback, &p.width]);
 
                         let c = &mut cols[1];
+                        c.add_space(6.0);
+                        c.strong("Scan Points");
+                        rows!(c, setter, "points", [&p.scan_mode, &p.points, &p.point, &p.point_glide]);
+                        // One button per point: click to jump there.
+                        let n = p.points.value();
+                        let current = p.point.value();
+                        egui::Grid::new("ptbtns").spacing([3.0, 3.0]).show(c, |ui| {
+                            for i in 1..=n {
+                                let on = i == current && p.scan_mode.value() == ScanMode::Points;
+                                let b = egui::Button::new(format!("{i}")).min_size(egui::vec2(28.0, 22.0)).selected(on);
+                                if ui.add(b).clicked() {
+                                    if p.scan_mode.value() != ScanMode::Points {
+                                        setter.begin_set_parameter(&p.scan_mode);
+                                        setter.set_parameter(&p.scan_mode, ScanMode::Points);
+                                        setter.end_set_parameter(&p.scan_mode);
+                                    }
+                                    setter.begin_set_parameter(&p.point);
+                                    setter.set_parameter(&p.point, i);
+                                    setter.end_set_parameter(&p.point);
+                                }
+                                if i % 8 == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
                         c.add_space(6.0);
                         c.strong("Grain & Motion");
                         rows!(c, setter, "grain", [
