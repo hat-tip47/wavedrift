@@ -66,6 +66,8 @@ pub struct OscParams {
     pub shape: EnumParam<Shape>,
     #[id = "pos"]
     pub position: FloatParam,
+    #[id = "target"]
+    pub target: FloatParam,
     #[id = "drift"]
     pub drift: FloatParam,
     #[id = "level"]
@@ -73,7 +75,7 @@ pub struct OscParams {
 }
 
 impl OscParams {
-    fn new(tag: &str, fine: f32, window: f32, position: f32, drift: f32, level: f32) -> Self {
+    fn new(tag: &str, fine: f32, window: f32, position: f32, target: f32, drift: f32, level: f32) -> Self {
         let n = |s: &str| format!("{tag} {s}");
         Self {
             mode: EnumParam::new(n("Mode"), OscMode::Tone),
@@ -90,6 +92,7 @@ impl OscParams {
             .with_value_to_string(Arc::new(|v| format!("{v:.2}x"))),
             shape: EnumParam::new(n("Shape"), Shape::Smooth),
             position: percent(&n("Scan Position"), position),
+            target: percent(&n("Scan Target"), target),
             drift: FloatParam::new(
                 n("Scan Drift"),
                 drift,
@@ -120,6 +123,19 @@ pub struct WdParams {
     pub osc_a: OscParams,
     #[nested(id_prefix = "b", group = "Oscillator B")]
     pub osc_b: OscParams,
+
+    #[id = "heads"]
+    pub heads: IntParam,
+    #[id = "spray"]
+    pub spray: FloatParam,
+    #[id = "jitter"]
+    pub jitter: FloatParam,
+    #[id = "jrate"]
+    pub jitter_rate: FloatParam,
+    #[id = "sglide"]
+    pub scan_glide: FloatParam,
+    #[id = "scurve"]
+    pub scan_curve: FloatParam,
 
     #[id = "ring"]
     pub ring: FloatParam,
@@ -194,8 +210,30 @@ impl Default for WdParams {
             sample_path: Arc::new(RwLock::new(String::new())),
 
             source: EnumParam::new("Source", Source::Vowels),
-            osc_a: OscParams::new("A", 0.0, 600.0, 0.2, 0.03, 0.8),
-            osc_b: OscParams::new("B", 0.07, 900.0, 0.6, -0.02, 0.6),
+            osc_a: OscParams::new("A", 0.0, 600.0, 0.1, 0.55, 0.005, 0.8),
+            osc_b: OscParams::new("B", 0.07, 900.0, 0.7, 0.35, -0.005, 0.6),
+
+            heads: IntParam::new("Read Heads", 3, IntRange::Linear { min: 1, max: 8 }),
+            spray: percent("Spray", 0.25),
+            jitter: percent("Jitter", 0.25),
+            jitter_rate: FloatParam::new(
+                "Jitter Speed",
+                4.0,
+                FloatRange::Skewed { min: 0.1, max: 40.0, factor: FloatRange::skew_factor(-2.0) },
+            )
+            .with_unit(" Hz")
+            .with_value_to_string(formatters::v2s_f32_rounded(2)),
+            scan_glide: time_param("Scan Glide", 0.0, 20000.0, 4000.0),
+            scan_curve: FloatParam::new("Scan Curve", 0.5, FloatRange::Linear { min: -1.0, max: 1.0 })
+                .with_value_to_string(Arc::new(|v| {
+                    if v > 0.05 {
+                        format!("Ease in {:.0}%", v * 100.0)
+                    } else if v < -0.05 {
+                        format!("Slam {:.0}%", -v * 100.0)
+                    } else {
+                        "Linear".into()
+                    }
+                })),
 
             ring: percent("Ring Mod", 0.0),
             feedback: percent("Feedback", 0.0),

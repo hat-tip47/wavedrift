@@ -14,6 +14,7 @@ pub struct OscSettings {
     pub tone_window: f32,
     pub shape: Shape,
     pub position: f32,
+    pub target: f32,
     /// Fraction of the sound per second (bipolar).
     pub drift: f32,
     pub level: f32,
@@ -23,6 +24,7 @@ pub struct OscSettings {
 pub struct Settings {
     pub sr: f32,
     pub osc: [OscSettings; 2],
+    pub grain: GrainSettings,
     pub ring: f32,
     pub feedback: f32,
     pub width: f32,
@@ -124,22 +126,83 @@ impl Svf {
     }
 }
 
-/// A scanning oscillator: loops a small window of the sound while the window
-/// itself drifts through the sound.
+pub const MAX_HEADS: usize = 8;
+
+/// Grain and motion settings shared by both oscillators.
+#[derive(Clone, Copy)]
+pub struct GrainSettings {
+    pub heads: usize,
+    /// Max random jump per head per cycle, as a fraction of the sound.
+    pub spray: f32,
+    /// Max wandering offset, as a fraction of the sound.
+    pub jitter_span: f32,
+    pub jitter_rate: f32,
+    pub glide_s: f32,
+    pub curve: f32,
+}
+
+/// Folds any position back into 0..1 by bouncing off the ends.
+#[inline]
+fn reflect(x: f64) -> f64 {
+    let m = x.rem_euclid(2.0);
+    if m > 1.0 { 2.0 - m } else { m }
+}
+
+/// A scanning oscillator: several read heads loop small windows of the
+/// sound. The scan point glides from Position to Target and freezes there,
+/// wanders with jitter, and drifts; each head also jumps by a random "spray"
+/// amount every cycle, which is what makes it grainy rather than literal.
 #[derive(Clone, Copy)]
 struct Osc {
     phase: f64,
-    scan: f64,
-    scan_dir: f64,
+    drift: f64,
+    head_off: [f64; MAX_HEADS],
+    head_prev: [f64; MAX_HEADS],
+    jit_cur: f32,
+    jit_target: f32,
+    jit_timer: f32,
+    rng: u32,
 }
 
 impl Osc {
-    fn new(position: f32, phase: f64) -> Self {
-        Self { phase, scan: position as f64, scan_dir: 1.0 }
+    fn new(phase: f64, seed: u32) -> Self {
+        Self {
+            phase,
+            drift: 0.0,
+            head_off: [0.0; MAX_HEADS],
+            head_prev: [0.0; MAX_HEADS],
+            jit_cur: 0.0,
+            jit_target: 0.0,
+            jit_timer: 0.0,
+            rng: seed | 1,
+        }
     }
 
     #[inline]
-    fn render(&mut self, s: &OscSettings, pitch: f32, pm: f64, src: &Sample, sr: f32) -> f32 {
+    fn rand(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        (self.rng >> 8) as f32 / (1u32 << 24) as f32
+    }
+
+    #[inline]
+    fn bipolar(&mut self) -> f32 {
+        self.rand() * 2.0 - 1.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn render(
+        &mut self,
+        s: &OscSettings,
+        g: &GrainSettings,
+        elapsed: f32,
+        pitch: f32,
+        pm: f64,
+        src: &Sample,
+        sr: f32,
+    ) -> f32 {
         let n = src.len() as f64;
         let freq = match s.mode {
             OscMode::Tone => 440.0 * 2f32.powf((pitch - 69.0) / 12.0) * s.ratio,
@@ -160,32 +223,54 @@ impl Osc {
         let speed = window * dphase * if s.shape == Shape::BackForth { 2.0 } else { 1.0 };
         let level = if speed > 1.0 { speed.log2() as usize } else { 0 };
 
-        let center = self.scan * n;
-        let p = (self.phase + pm).rem_euclid(1.0);
-        let out = match s.shape {
-            Shape::Forward => src.read(center + (p - 0.5) * window, level),
-            Shape::BackForth => {
-                let tri = 1.0 - (2.0 * p - 1.0).abs();
-                src.read(center + (tri - 0.5) * window, level)
+        // Scan glide: from Position to Target, then hold.
+        let t = if g.glide_s > 0.0 { (elapsed / g.glide_s).min(1.0) } else { 1.0 };
+        let e = 2f32.powf(g.curve * 2.0);
+        let shaped = if g.curve >= 0.0 { 1.0 - (1.0 - t).powf(e) } else { t.powf(1.0 / e) };
+        let base = s.position + (s.target - s.position) * shaped;
+
+        // Jitter: a wandering random offset that keeps a frozen spot alive.
+        self.jit_timer -= 1.0;
+        if self.jit_timer <= 0.0 {
+            self.jit_target = self.bipolar();
+            self.jit_timer = sr / g.jitter_rate * (0.5 + self.rand());
+        }
+        let slew = 1.0 - (-std::f32::consts::TAU * g.jitter_rate * 1.5 / sr).exp();
+        self.jit_cur += (self.jit_target - self.jit_cur) * slew;
+
+        let scan = reflect(base as f64 + self.drift + (self.jit_cur * g.jitter_span) as f64);
+        let center = scan * n;
+        let p0 = (self.phase + pm).rem_euclid(1.0);
+
+        // Smooth needs at least two heads so their fades overlap.
+        let heads = if s.shape == Shape::Smooth { g.heads.clamp(2, MAX_HEADS) } else { g.heads.clamp(1, MAX_HEADS) };
+        let mut sum = 0.0f32;
+        for h in 0..heads {
+            let p = (p0 + h as f64 / heads as f64) % 1.0;
+            if p < self.head_prev[h] {
+                // This head just started a new cycle: give it a new random spot.
+                self.head_off[h] = (self.bipolar() * g.spray) as f64;
             }
-            Shape::Smooth => {
-                let q = (p + 0.5) % 1.0;
-                let w = (std::f64::consts::PI * p).sin();
-                let w1 = (w * w) as f32;
-                src.read(center + (p - 0.5) * window, level) * w1
-                    + src.read(center + (q - 0.5) * window, level) * (1.0 - w1)
-            }
-        };
+            self.head_prev[h] = p;
+            let c = center + self.head_off[h] * n;
+            sum += match s.shape {
+                Shape::Forward => src.read(c + (p - 0.5) * window, level),
+                Shape::BackForth => {
+                    let tri = 1.0 - (2.0 * p - 1.0).abs();
+                    src.read(c + (tri - 0.5) * window, level)
+                }
+                Shape::Smooth => {
+                    let w = (std::f64::consts::PI * p).sin();
+                    src.read(c + (p - 0.5) * window, level) * (w * w) as f32
+                }
+            };
+        }
+        // Keep the level roughly steady as heads are added.
+        let norm = if s.shape == Shape::Smooth { heads as f32 * 0.5 } else { heads as f32 };
+        let out = sum / norm.powf(0.75);
 
         self.phase = (self.phase + dphase).fract();
-        self.scan += s.drift as f64 / sr as f64 * self.scan_dir;
-        if self.scan > 1.0 {
-            self.scan = 2.0 - self.scan;
-            self.scan_dir = -1.0;
-        } else if self.scan < 0.0 {
-            self.scan = -self.scan;
-            self.scan_dir = 1.0;
-        }
+        self.drift += s.drift as f64 / sr as f64;
         out
     }
 }
@@ -198,6 +283,8 @@ pub struct Voice {
     target: f32,
     glide_step: f32,
     osc: [Osc; 2],
+    /// Seconds since the note started (drives the scan glide).
+    elapsed: f32,
     aenv: Env,
     fenv: Env,
     filt: [[Svf; 4]; 2],
@@ -214,7 +301,8 @@ impl Voice {
             pitch: 60.0,
             target: 60.0,
             glide_step: 0.0,
-            osc: [Osc::new(0.0, 0.0); 2],
+            osc: [Osc::new(0.0, 1); 2],
+            elapsed: 0.0,
             aenv: Env::new(),
             fenv: Env::new(),
             filt: [[Svf::default(); 4]; 2],
@@ -241,7 +329,8 @@ impl Voice {
         self.set_target(note, s);
         self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let ph = (self.seed >> 8) as f64 / (1u32 << 24) as f64;
-        self.osc = [Osc::new(s.osc[0].position, ph), Osc::new(s.osc[1].position, (ph + 0.37) % 1.0)];
+        self.osc = [Osc::new(ph, self.seed), Osc::new((ph + 0.37) % 1.0, self.seed.rotate_left(13))];
+        self.elapsed = 0.0;
         if !was_active {
             self.filt = [[Svf::default(); 4]; 2];
             self.prev_out = 0.0;
@@ -284,8 +373,9 @@ impl Voice {
 
         // Feedback bends both oscillators' read position by the last output.
         let pm = (s.feedback * s.feedback * self.prev_out * 0.5) as f64;
-        let a_raw = self.osc[0].render(&s.osc[0], self.pitch, pm, src, s.sr);
-        let b_raw = self.osc[1].render(&s.osc[1], self.pitch, pm, src, s.sr);
+        let a_raw = self.osc[0].render(&s.osc[0], &s.grain, self.elapsed, self.pitch, pm, src, s.sr);
+        let b_raw = self.osc[1].render(&s.osc[1], &s.grain, self.elapsed, self.pitch, pm, src, s.sr);
+        self.elapsed += 1.0 / s.sr;
         let a = a_raw * ((1.0 - s.ring) + s.ring * b_raw * 1.5) * s.osc[0].level;
         let b = b_raw * s.osc[1].level;
 

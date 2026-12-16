@@ -64,6 +64,7 @@ fn osc_settings(p: &OscParams) -> OscSettings {
         tone_window: p.tone_window.value(),
         shape: p.shape.value(),
         position: p.position.value(),
+        target: p.target.value(),
         drift: p.drift.value(),
         level: p.level.value(),
     }
@@ -83,6 +84,14 @@ impl Wavedrift {
         Settings {
             sr,
             osc: [osc_settings(&p.osc_a), osc_settings(&p.osc_b)],
+            grain: voice::GrainSettings {
+                heads: p.heads.value() as usize,
+                spray: p.spray.value().powi(2) * 0.1,
+                jitter_span: p.jitter.value().powi(2) * 0.15,
+                jitter_rate: p.jitter_rate.value(),
+                glide_s: p.scan_glide.value() * 0.001,
+                curve: p.scan_curve.value(),
+            },
             ring: p.ring.value(),
             feedback: p.feedback.value(),
             width: p.width.value(),
@@ -400,6 +409,32 @@ mod tests {
             check(&format!("scratch / {label}"), &out);
             save(&format!("scratch-{label}"), &out);
         }
+    }
+
+    #[test]
+    fn grain_extremes_and_user_sample() {
+        let mut w = plugin();
+        // Use one of the user's stems if given, so the render is a real-world check.
+        if let Ok(path) = std::env::var("WD_SAMPLE") {
+            w.builtins[0] = Arc::new(Sample::load(std::path::Path::new(&path)).unwrap());
+        }
+        let mut s = w.settings();
+        s.grain.heads = 8;
+        s.grain.spray = 0.1;
+        s.grain.jitter_span = 0.15;
+        s.grain.jitter_rate = 40.0;
+        for shape in [Shape::Smooth, Shape::Forward, Shape::BackForth] {
+            for o in s.osc.iter_mut() { o.shape = shape; }
+            let out = play(&mut w, &s, 0, &[48, 55, 60]);
+            check("grain extremes", &out);
+        }
+        // Default grain settings on the (user) sample, for listening.
+        let mut w2 = plugin();
+        w2.builtins[0] = w.builtins[0].clone();
+        let s2 = w2.settings();
+        let out = play(&mut w2, &s2, 0, &[48, 55, 60, 63]);
+        check("defaults on sample", &out);
+        save("grainy-defaults", &out);
     }
 
     impl OscSettings {

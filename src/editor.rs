@@ -26,7 +26,7 @@ macro_rules! rows {
 fn osc_section(ui: &mut egui::Ui, setter: &ParamSetter, title: &str, o: &OscParams) {
     ui.add_space(6.0);
     ui.strong(title);
-    rows!(ui, setter, title, [&o.mode, &o.octave, &o.fine, &o.tone_window, &o.window, &o.shape, &o.position, &o.drift, &o.level]);
+    rows!(ui, setter, title, [&o.mode, &o.octave, &o.fine, &o.tone_window, &o.window, &o.shape, &o.position, &o.target, &o.drift, &o.level]);
 }
 
 pub fn create(
@@ -77,6 +77,11 @@ pub fn create(
                         rows!(&mut cols[0], setter, "mix", [&p.ring, &p.feedback, &p.width]);
 
                         let c = &mut cols[1];
+                        c.add_space(6.0);
+                        c.strong("Grain & Motion");
+                        rows!(c, setter, "grain", [
+                            &p.heads, &p.spray, &p.jitter, &p.jitter_rate, &p.scan_glide, &p.scan_curve
+                        ]);
                         c.add_space(6.0);
                         c.strong("Voice");
                         rows!(c, setter, "voice", [&p.voice_mode, &p.glide]);
