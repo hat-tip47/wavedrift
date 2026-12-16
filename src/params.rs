@@ -49,6 +49,42 @@ pub enum Poles {
     Eight,
 }
 
+#[derive(Enum, PartialEq, Eq, Clone, Copy)]
+pub enum EchoSync {
+    #[name = "Free (ms)"]
+    Free,
+    #[name = "1/16"]
+    Sixteenth,
+    #[name = "1/8"]
+    Eighth,
+    #[name = "1/8 dotted"]
+    EighthDotted,
+    #[name = "1/4"]
+    Quarter,
+    #[name = "1/4 dotted"]
+    QuarterDotted,
+    #[name = "1/2"]
+    Half,
+    #[name = "1 bar"]
+    Bar,
+}
+
+impl EchoSync {
+    /// Length in beats, or None for free time.
+    pub fn beats(self) -> Option<f32> {
+        Some(match self {
+            EchoSync::Free => return None,
+            EchoSync::Sixteenth => 0.25,
+            EchoSync::Eighth => 0.5,
+            EchoSync::EighthDotted => 0.75,
+            EchoSync::Quarter => 1.0,
+            EchoSync::QuarterDotted => 1.5,
+            EchoSync::Half => 2.0,
+            EchoSync::Bar => 4.0,
+        })
+    }
+}
+
 #[derive(Params)]
 pub struct OscParams {
     #[id = "mode"]
@@ -179,8 +215,50 @@ pub struct WdParams {
     #[id = "rel"]
     pub release: FloatParam,
 
+    // --- Effects ---
+    #[id = "drv"]
+    pub drive: FloatParam,
+    #[id = "drvtone"]
+    pub drive_tone: FloatParam,
+    #[id = "drvmix"]
+    pub drive_mix: FloatParam,
+    #[id = "flgrate"]
+    pub flg_rate: FloatParam,
+    #[id = "flgdepth"]
+    pub flg_depth: FloatParam,
+    #[id = "flgfb"]
+    pub flg_fb: FloatParam,
+    #[id = "flgmix"]
+    pub flg_mix: FloatParam,
+    #[id = "echosync"]
+    pub echo_sync: EnumParam<EchoSync>,
+    #[id = "echoms"]
+    pub echo_ms: FloatParam,
+    #[id = "echofb"]
+    pub echo_fb: FloatParam,
+    #[id = "echodamp"]
+    pub echo_damp: FloatParam,
+    #[id = "echopp"]
+    pub echo_pingpong: BoolParam,
+    #[id = "echomix"]
+    pub echo_mix: FloatParam,
+    #[id = "revsize"]
+    pub rev_size: FloatParam,
+    #[id = "revdecay"]
+    pub rev_decay: FloatParam,
+    #[id = "revdamp"]
+    pub rev_damp: FloatParam,
+    #[id = "revmix"]
+    pub rev_mix: FloatParam,
+
     #[id = "gain"]
     pub gain: FloatParam,
+}
+
+fn hz(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Skewed { min, max, factor: FloatRange::skew_factor(-2.0) })
+        .with_value_to_string(formatters::v2s_f32_hz_then_khz(1))
+        .with_string_to_value(formatters::s2v_f32_hz_then_khz())
 }
 
 pub fn percent(name: &str, default: f32) -> FloatParam {
@@ -206,7 +284,7 @@ pub fn time_param(name: &str, min: f32, max: f32, default: f32) -> FloatParam {
 impl Default for WdParams {
     fn default() -> Self {
         Self {
-            editor_state: EguiState::from_size(900, 700),
+            editor_state: EguiState::from_size(1240, 720),
             sample_path: Arc::new(RwLock::new(String::new())),
 
             source: EnumParam::new("Source", Source::Vowels),
@@ -264,6 +342,40 @@ impl Default for WdParams {
             decay: time_param("Decay", 1.0, 10000.0, 800.0),
             sustain: percent("Sustain", 0.8),
             release: time_param("Release", 1.0, 15000.0, 2000.0),
+
+            drive: percent("Drive", 0.3),
+            drive_tone: hz("Drive Tone", 6000.0, 800.0, 16000.0),
+            drive_mix: percent("Drive Mix", 0.0),
+            flg_rate: FloatParam::new(
+                "Flanger Rate",
+                0.15,
+                FloatRange::Skewed { min: 0.01, max: 10.0, factor: FloatRange::skew_factor(-2.0) },
+            )
+            .with_unit(" Hz")
+            .with_value_to_string(formatters::v2s_f32_rounded(2)),
+            flg_depth: percent("Flanger Depth", 0.5),
+            flg_fb: FloatParam::new("Flanger Feedback", 0.4, FloatRange::Linear { min: -0.9, max: 0.9 })
+                .with_value_to_string(Arc::new(|v| format!("{:+.0}%", v * 100.0))),
+            flg_mix: percent("Flanger Mix", 0.0),
+            echo_sync: EnumParam::new("Echo Time", EchoSync::QuarterDotted),
+            echo_ms: time_param("Echo Free Time", 10.0, 4000.0, 450.0),
+            echo_fb: FloatParam::new("Echo Feedback", 0.45, FloatRange::Linear { min: 0.0, max: 0.95 })
+                .with_unit("%")
+                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_string_to_value(formatters::s2v_f32_percentage()),
+            echo_damp: hz("Echo Darkening", 3500.0, 300.0, 18000.0),
+            echo_pingpong: BoolParam::new("Echo Ping-Pong", true),
+            echo_mix: percent("Echo Mix", 0.15),
+            rev_size: percent("Reverb Size", 0.7),
+            rev_decay: FloatParam::new(
+                "Reverb Decay",
+                4.0,
+                FloatRange::Skewed { min: 0.3, max: 30.0, factor: FloatRange::skew_factor(-1.5) },
+            )
+            .with_unit(" s")
+            .with_value_to_string(formatters::v2s_f32_rounded(1)),
+            rev_damp: hz("Reverb Darkening", 6000.0, 500.0, 18000.0),
+            rev_mix: percent("Reverb Mix", 0.3),
 
             gain: FloatParam::new(
                 "Output",

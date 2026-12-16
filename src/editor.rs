@@ -9,7 +9,7 @@ use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const SLIDER_W: f32 = 230.0;
+const SLIDER_W: f32 = 200.0;
 
 macro_rules! rows {
     ($ui:expr, $setter:expr, $id:expr, [$($p:expr),* $(,)?]) => {
@@ -69,7 +69,7 @@ pub fn create(
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let p = &params;
-                    ui.columns(2, |cols| {
+                    ui.columns(3, |cols| {
                         osc_section(&mut cols[0], setter, "Oscillator A", &p.osc_a);
                         osc_section(&mut cols[0], setter, "Oscillator B", &p.osc_b);
                         cols[0].add_space(6.0);
@@ -96,6 +96,22 @@ pub fn create(
                         c.add_space(6.0);
                         c.strong("Amp Envelope");
                         rows!(c, setter, "aenv", [&p.attack, &p.decay, &p.sustain, &p.release]);
+
+                        let c = &mut cols[2];
+                        c.add_space(6.0);
+                        c.strong("Drive");
+                        rows!(c, setter, "drive", [&p.drive, &p.drive_tone, &p.drive_mix]);
+                        c.add_space(6.0);
+                        c.strong("Flanger");
+                        rows!(c, setter, "flg", [&p.flg_rate, &p.flg_depth, &p.flg_fb, &p.flg_mix]);
+                        c.add_space(6.0);
+                        c.strong("Echo");
+                        rows!(c, setter, "echo", [
+                            &p.echo_sync, &p.echo_ms, &p.echo_fb, &p.echo_damp, &p.echo_pingpong, &p.echo_mix
+                        ]);
+                        c.add_space(6.0);
+                        c.strong("Reverb");
+                        rows!(c, setter, "rev", [&p.rev_size, &p.rev_decay, &p.rev_damp, &p.rev_mix]);
                         c.add_space(6.0);
                         c.strong("Output");
                         rows!(c, setter, "out", [&p.gain]);

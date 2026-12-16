@@ -8,6 +8,7 @@ use std::sync::Arc;
 mod builtins;
 mod compat;
 mod editor;
+mod fx;
 mod params;
 mod sample;
 mod voice;
@@ -29,6 +30,7 @@ pub struct Wavedrift {
     builtins: Vec<Arc<Sample>>,
     user: Arc<Sample>,
     voices: Vec<Voice>,
+    fx: fx::FxChain,
     sr: f32,
     note_counter: u64,
     last_note: Option<f32>,
@@ -47,6 +49,7 @@ impl Default for Wavedrift {
             builtins: Vec::new(),
             user: Arc::new(Sample::empty()),
             voices: (0..NUM_VOICES).map(|i| Voice::new(0x9E37_79B9u32.wrapping_mul(i as u32 + 1))).collect(),
+            fx: fx::FxChain::new(44100.0),
             sr: 44100.0,
             note_counter: 0,
             last_note: None,
@@ -104,6 +107,33 @@ impl Wavedrift {
             filter_vel: p.filter_vel.value(),
             fenv: EnvSettings::new(sr, p.f_attack.value(), p.f_decay.value(), p.f_sustain.value(), p.f_release.value()),
             aenv: EnvSettings::new(sr, p.attack.value(), p.decay.value(), p.sustain.value(), p.release.value()),
+        }
+    }
+
+    fn fx_settings(&self, tempo: f32) -> fx::FxSettings {
+        let p = &self.params;
+        let echo_s = match p.echo_sync.value().beats() {
+            Some(beats) => beats * 60.0 / tempo.max(20.0),
+            None => p.echo_ms.value() * 0.001,
+        }
+        .min(4.0);
+        fx::FxSettings {
+            drive_gain: 1.0 + 40.0 * p.drive.value().powi(2),
+            drive_tone_hz: p.drive_tone.value(),
+            drive_mix: p.drive_mix.value(),
+            flg_rate: p.flg_rate.value(),
+            flg_depth: p.flg_depth.value(),
+            flg_fb: p.flg_fb.value(),
+            flg_mix: p.flg_mix.value(),
+            echo_samples: echo_s * self.sr,
+            echo_fb: p.echo_fb.value(),
+            echo_damp_hz: p.echo_damp.value(),
+            echo_pingpong: p.echo_pingpong.value(),
+            echo_mix: p.echo_mix.value(),
+            rev_size: p.rev_size.value(),
+            rev_decay_s: p.rev_decay.value(),
+            rev_damp_hz: p.rev_damp.value(),
+            rev_mix: p.rev_mix.value(),
         }
     }
 
@@ -206,6 +236,7 @@ impl Plugin for Wavedrift {
         _context: &mut impl InitContext<Self>,
     ) -> bool {
         self.sr = buffer_config.sample_rate;
+        self.fx = fx::FxChain::new(self.sr);
         if self.builtins.is_empty() {
             self.builtins = builtins::all().into_iter().map(Arc::new).collect();
         }
@@ -230,6 +261,7 @@ impl Plugin for Wavedrift {
     fn reset(&mut self) {
         self.voices.iter_mut().for_each(Voice::kill);
         self.held_len = 0;
+        self.fx.clear();
     }
 
     fn process(
@@ -240,6 +272,9 @@ impl Plugin for Wavedrift {
     ) -> ProcessStatus {
         self.slot.take_into(&mut self.user);
         let s = self.settings();
+        let tempo = context.transport().tempo.unwrap_or(120.0) as f32;
+        let fxs = self.fx_settings(tempo);
+        self.fx.update(&fxs);
 
         let mut next_event = context.next_event();
         for (i, mut frame_out) in buffer.iter_samples().enumerate() {
@@ -268,7 +303,9 @@ impl Plugin for Wavedrift {
             for v in self.voices.iter_mut().filter(|v| v.is_active()) {
                 v.render(&s, src, &mut frame);
             }
+            let (l, r) = self.fx.process(frame[0], frame[1], &fxs);
             let gain = self.params.gain.smoothed.next();
+            let frame = [l, r];
             for (ch, out) in frame_out.iter_mut().enumerate() {
                 *out = frame[ch.min(1)] * gain;
             }
@@ -435,6 +472,70 @@ mod tests {
         let out = play(&mut w2, &s2, 0, &[48, 55, 60, 63]);
         check("defaults on sample", &out);
         save("grainy-defaults", &out);
+    }
+
+    fn fx_all_on(w: &Wavedrift) -> fx::FxSettings {
+        let mut f = w.fx_settings(140.0);
+        f.drive_mix = 0.5;
+        f.flg_mix = 0.6;
+        f.echo_mix = 0.4;
+        f.rev_mix = 0.5;
+        f
+    }
+
+    /// Runs `input` (stereo) through the chain, then `tail_s` of silence.
+    fn run_fx(fx: &mut fx::FxChain, f: &fx::FxSettings, input: &[f32], tail_s: f32) -> Vec<f32> {
+        fx.update(f);
+        let mut out = Vec::new();
+        let tail = (48000.0 * tail_s) as usize;
+        for i in 0..input.len() / 2 + tail {
+            let (l, r) = if i < input.len() / 2 { (input[2 * i], input[2 * i + 1]) } else { (0.0, 0.0) };
+            let (a, b) = fx.process(l, r, f);
+            out.push(a);
+            out.push(b);
+        }
+        out
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn effects_extremes_stay_stable_and_decay() {
+        let mut w = plugin();
+        let s = w.settings();
+        let dry = play(&mut w, &s, 0, &[48, 55, 60]);
+        let base = fx_all_on(&w);
+
+        let cases: [(&str, fn(&mut fx::FxSettings)); 6] = [
+            ("all effects on", |_| {}),
+            ("drive max", |f| { f.drive_gain = 41.0; f.drive_mix = 1.0; }),
+            ("flanger fb +90%", |f| { f.flg_fb = 0.9; f.flg_mix = 1.0; f.flg_depth = 1.0; }),
+            ("flanger fb -90%", |f| { f.flg_fb = -0.9; f.flg_mix = 1.0; f.flg_rate = 10.0; }),
+            ("echo fb 95%", |f| { f.echo_fb = 0.95; f.echo_mix = 1.0; f.echo_damp_hz = 18000.0; }),
+            ("reverb 30 s, size max", |f| { f.rev_decay_s = 30.0; f.rev_size = 1.0; f.rev_mix = 1.0; f.rev_damp_hz = 18000.0; }),
+        ];
+        for (label, tweak) in cases {
+            let mut f = fx_all_on(&w);
+            tweak(&mut f);
+            let mut chain = fx::FxChain::new(48000.0);
+            let out = run_fx(&mut chain, &f, &dry, 12.0);
+            assert!(out.iter().all(|v| v.is_finite()), "{label}: NaN/inf");
+            let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let n = out.len();
+            let early = rms(&out[n - 2 * 48000 * 11..n - 2 * 48000 * 10]); // 1 s after input ends
+            let late = rms(&out[n - 2 * 48000..]);                        // last second
+            println!("{label:<24} peak {peak:.3}  tail rms 1s-after {early:.5} -> end {late:.5}");
+            assert!(peak < 1.5, "{label}: too loud / running away");
+            assert!(late <= early * 1.05 + 1e-6, "{label}: tail is growing, not fading");
+        }
+        let _ = base;
+
+        // A listening render: grainy defaults + all effects.
+        let mut chain = fx::FxChain::new(48000.0);
+        let out = run_fx(&mut chain, &fx_all_on(&w), &dry, 4.0);
+        save("with-effects", &out);
     }
 
     impl OscSettings {
