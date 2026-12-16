@@ -2,6 +2,8 @@
 
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug)]
@@ -40,6 +42,65 @@ pub enum ScanMode {
     /// The sound is divided into points; jump between them.
     Points,
 }
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy)]
+pub enum PointMotion {
+    /// You choose the point (dial or Point slider).
+    Manual,
+    /// Jump to a random point in time with the song.
+    Random,
+    /// Step through the points in order, in time with the song.
+    Sequence,
+    /// The key you play picks the point.
+    Keys,
+}
+
+#[derive(Enum, PartialEq, Eq, Clone, Copy)]
+pub enum StepRate {
+    #[name = "1/16"]
+    Sixteenth,
+    #[name = "1/8"]
+    Eighth,
+    #[name = "1/4"]
+    Quarter,
+    #[name = "1/2"]
+    Half,
+    #[name = "1 bar"]
+    Bar,
+    #[name = "2 bars"]
+    TwoBars,
+}
+
+impl StepRate {
+    pub fn beats(self) -> f32 {
+        match self {
+            StepRate::Sixteenth => 0.25,
+            StepRate::Eighth => 0.5,
+            StepRate::Quarter => 1.0,
+            StepRate::Half => 2.0,
+            StepRate::Bar => 4.0,
+            StepRate::TwoBars => 8.0,
+        }
+    }
+}
+
+/// One preset slot: a name and every sound setting, as normalized values.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Preset {
+    pub name: String,
+    pub values: HashMap<String, f32>,
+}
+
+/// The eight preset slots the numbered buttons switch between.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct PresetBank {
+    pub active: usize,
+    pub slots: Vec<Preset>,
+}
+
+/// Settings presets leave alone: the sample choice, loudness and the morph
+/// time itself.
+pub const NOT_IN_PRESETS: &[&str] = &["source", "gain", "morph"];
 
 #[derive(Enum, PartialEq, Eq, Clone, Copy)]
 pub enum VoiceMode {
@@ -159,6 +220,12 @@ pub struct WdParams {
     pub editor_state: Arc<EguiState>,
     #[persist = "sample-path"]
     pub sample_path: Arc<RwLock<String>>,
+    #[persist = "presets"]
+    pub presets: Arc<RwLock<PresetBank>>,
+
+    /// How long switching preset takes to slide from one sound to the next.
+    #[id = "morph"]
+    pub morph_time: FloatParam,
 
     #[id = "source"]
     pub source: EnumParam<Source>,
@@ -176,6 +243,10 @@ pub struct WdParams {
     pub point: IntParam,
     #[id = "ptglide"]
     pub point_glide: FloatParam,
+    #[id = "ptmotion"]
+    pub point_motion: EnumParam<PointMotion>,
+    #[id = "ptrate"]
+    pub point_rate: EnumParam<StepRate>,
 
     #[id = "heads"]
     pub heads: IntParam,
@@ -300,9 +371,20 @@ pub fn time_param(name: &str, min: f32, max: f32, default: f32) -> FloatParam {
 
 impl Default for WdParams {
     fn default() -> Self {
+        let params = Self::blank();
+        let bank = crate::presets::factory(&params);
+        *params.presets.write().unwrap() = bank;
+        params
+    }
+}
+
+impl WdParams {
+    fn blank() -> Self {
         Self {
-            editor_state: EguiState::from_size(1240, 720),
+            editor_state: EguiState::from_size(1240, 780),
             sample_path: Arc::new(RwLock::new(String::new())),
+            presets: Arc::new(RwLock::new(PresetBank::default())),
+            morph_time: time_param("Morph Time", 0.0, 10000.0, 1500.0),
 
             source: EnumParam::new("Source", Source::Vowels),
             osc_a: OscParams::new("A", 0.0, 600.0, 0.1, 0.55, 0.005, 0.8),
@@ -312,6 +394,8 @@ impl Default for WdParams {
             points: IntParam::new("Points", 8, IntRange::Linear { min: 2, max: 32 }),
             point: IntParam::new("Point", 1, IntRange::Linear { min: 1, max: 32 }),
             point_glide: time_param("Jump Glide", 0.0, 10000.0, 0.0),
+            point_motion: EnumParam::new("Point Motion", PointMotion::Manual),
+            point_rate: EnumParam::new("Step Rate", StepRate::Quarter),
 
             heads: IntParam::new("Read Heads", 3, IntRange::Linear { min: 1, max: 8 }),
             spray: percent("Spray", 0.25),
@@ -379,15 +463,15 @@ impl Default for WdParams {
             flg_fb: FloatParam::new("Flanger Feedback", 0.4, FloatRange::Linear { min: -0.9, max: 0.9 })
                 .with_value_to_string(Arc::new(|v| format!("{:+.0}%", v * 100.0))),
             flg_mix: percent("Flanger Mix", 0.0),
-            echo_sync: EnumParam::new("Echo Time", EchoSync::QuarterDotted),
-            echo_ms: time_param("Echo Free Time", 10.0, 4000.0, 450.0),
-            echo_fb: FloatParam::new("Echo Feedback", 0.45, FloatRange::Linear { min: 0.0, max: 0.95 })
+            echo_sync: EnumParam::new("Delay Time", EchoSync::QuarterDotted),
+            echo_ms: time_param("Delay Free Time", 10.0, 4000.0, 450.0),
+            echo_fb: FloatParam::new("Delay Feedback", 0.45, FloatRange::Linear { min: 0.0, max: 0.95 })
                 .with_unit("%")
                 .with_value_to_string(formatters::v2s_f32_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
-            echo_damp: hz("Echo Darkening", 3500.0, 300.0, 18000.0),
-            echo_pingpong: BoolParam::new("Echo Ping-Pong", true),
-            echo_mix: percent("Echo Mix", 0.15),
+            echo_damp: hz("Delay Darkening", 3500.0, 300.0, 18000.0),
+            echo_pingpong: BoolParam::new("Delay Ping-Pong", true),
+            echo_mix: percent("Delay Mix", 0.2),
             rev_size: percent("Reverb Size", 0.7),
             rev_decay: FloatParam::new(
                 "Reverb Decay",

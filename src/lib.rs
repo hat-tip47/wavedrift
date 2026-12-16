@@ -10,10 +10,12 @@ mod compat;
 mod editor;
 mod fx;
 mod params;
+mod presets;
 mod sample;
 mod voice;
 
-use params::{OscParams, Poles, ScanMode, Source, VoiceMode, WdParams};
+use params::{OscParams, PointMotion, Poles, ScanMode, Source, VoiceMode, WdParams};
+use std::sync::atomic::{AtomicI32, Ordering};
 use sample::{Sample, SampleSlot};
 use voice::{EnvSettings, OscSettings, Settings, Voice};
 
@@ -41,6 +43,14 @@ pub struct Wavedrift {
     pt_from: f32,
     pt_to: f32,
     pt_elapsed: f32,
+    /// The point Random/Sequence motion is on, and progress to the next step (beats).
+    auto_point: i32,
+    step_pos: f64,
+    rng: u32,
+    /// Last key played, for Keys motion.
+    key_note: Option<u8>,
+    /// The point being played right now, for the dial (0 = not in points mode).
+    shown_point: Arc<AtomicI32>,
 }
 
 impl Default for Wavedrift {
@@ -62,6 +72,11 @@ impl Default for Wavedrift {
             pt_from: 0.0,
             pt_to: 0.0,
             pt_elapsed: f32::INFINITY,
+            auto_point: 1,
+            step_pos: 0.0,
+            rng: 0x2545_F491,
+            key_note: None,
+            shown_point: Arc::new(AtomicI32::new(0)),
         }
     }
 }
@@ -145,14 +160,44 @@ impl Wavedrift {
         }
     }
 
+    /// Which point (1-based) to play this sample, moving Random/Sequence on.
+    fn choose_point(&mut self, motion: PointMotion, manual: i32, points: i32, rate: f64, beats_per_sample: f64) -> i32 {
+        match motion {
+            PointMotion::Manual => manual.min(points),
+            PointMotion::Keys => self.key_note.map_or(1, |n| n as i32 % points + 1),
+            PointMotion::Random | PointMotion::Sequence => {
+                self.step_pos += beats_per_sample;
+                if self.step_pos >= rate {
+                    self.step_pos %= rate;
+                    self.auto_point = if motion == PointMotion::Sequence {
+                        self.auto_point % points + 1
+                    } else {
+                        // A random point, never the same one twice in a row.
+                        self.rng ^= self.rng << 13;
+                        self.rng ^= self.rng >> 17;
+                        self.rng ^= self.rng << 5;
+                        let r = (self.rng % (points as u32 - 1)) as i32 + 1;
+                        (self.auto_point - 1 + r) % points + 1
+                    };
+                }
+                self.auto_point = self.auto_point.clamp(1, points);
+                self.auto_point
+            }
+        }
+    }
+
     /// Points mode: the scan point for this sample, gliding on jumps.
-    fn next_point_base(&mut self) -> Option<f32> {
-        let p = &self.params;
-        if p.scan_mode.value() != ScanMode::Points {
+    fn next_point_base(&mut self, beats_per_sample: f64) -> Option<f32> {
+        let p = self.params.clone();
+        let motion = p.point_motion.value();
+        if p.scan_mode.value() != ScanMode::Points && motion == PointMotion::Manual {
+            self.shown_point.store(0, Ordering::Relaxed);
             return None;
         }
         let points = p.points.value();
-        let target = (p.point.value().min(points) - 1) as f32 / points as f32;
+        let chosen = self.choose_point(motion, p.point.value(), points, p.point_rate.value().beats() as f64, beats_per_sample);
+        self.shown_point.store(chosen, Ordering::Relaxed);
+        let target = (chosen - 1) as f32 / points as f32;
         let glide = p.point_glide.value() * 0.001;
         let t = if glide > 0.0 { (self.pt_elapsed / glide).min(1.0) } else { 1.0 };
         let current = self.pt_from + (self.pt_to - self.pt_from) * voice::shape_curve(t, p.scan_curve.value());
@@ -181,6 +226,7 @@ impl Wavedrift {
         self.note_counter += 1;
         let from = self.last_note.unwrap_or(note as f32);
         self.last_note = Some(note as f32);
+        self.key_note = Some(note);
 
         match self.params.voice_mode.value() {
             VoiceMode::Poly => {
@@ -256,7 +302,13 @@ impl Plugin for Wavedrift {
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        editor::create(self.params.clone(), self.slot.clone(), self.sample_name.clone(), self.loaded_flag.clone())
+        editor::create(
+            self.params.clone(),
+            self.slot.clone(),
+            self.sample_name.clone(),
+            self.loaded_flag.clone(),
+            self.shown_point.clone(),
+        )
     }
 
     fn initialize(
@@ -305,6 +357,15 @@ impl Plugin for Wavedrift {
         let tempo = context.transport().tempo.unwrap_or(120.0) as f32;
         let fxs = self.fx_settings(tempo);
         self.fx.update(&fxs);
+        let beats_per_sample = tempo as f64 / 60.0 / self.sr as f64;
+        // Keep stepped point motion locked to the song while it plays.
+        let t = context.transport();
+        if let (true, Some(pos)) = (t.playing, t.pos_beats()) {
+            let rate = self.params.point_rate.value().beats() as f64;
+            let synced = pos.rem_euclid(rate);
+            // If the song crossed a step since last block, make sure it still fires.
+            self.step_pos = if self.step_pos - synced > rate * 0.5 { synced + rate - beats_per_sample } else { synced };
+        }
 
         let mut next_event = context.next_event();
         for (i, mut frame_out) in buffer.iter_samples().enumerate() {
@@ -323,7 +384,7 @@ impl Plugin for Wavedrift {
                 next_event = context.next_event();
             }
 
-            let point_base = self.next_point_base();
+            let point_base = self.next_point_base(beats_per_sample);
             let src: &Sample = match self.params.source.value() {
                 Source::User if self.user.len() > 2 => &self.user,
                 Source::User => &self.builtins[0],
@@ -612,4 +673,60 @@ mod tests {
     impl OscSettings {
         fn octave_down(&mut self) { self.ratio *= 0.5; }
     }
+    /// Every factory preset names real settings and loads the values meant.
+    #[test]
+    fn factory_presets_load() {
+        let p = WdParams::default();
+        let bank = p.presets.read().unwrap().clone();
+        assert_eq!(bank.slots.len(), 8);
+        let ids = presets::preset_params(&p);
+        for preset in &bank.slots {
+            assert_eq!(preset.values.len(), ids.len(), "{} is missing settings", preset.name);
+            assert!(!preset.values.contains_key("source") && !preset.values.contains_key("gain"));
+        }
+        let ptr = |id: &str| ids.iter().find(|(i, _)| i == id).unwrap().1;
+        let plain = |slot: usize, id: &str| unsafe { ptr(id).preview_plain(bank.slots[slot].values[id]) };
+        assert_eq!(plain(3, "vmode"), 1.0, "Deep Root should be mono");
+        assert!((plain(3, "cutoff") - 600.0).abs() < 1.0);
+        assert_eq!(plain(6, "points"), 16.0);
+        assert_eq!(plain(7, "ptmotion"), 3.0, "Key Mosaic should use Keys");
+        println!("presets: {}", bank.slots.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "));
+    }
+
+    /// Sequence steps in order on the beat; Random never repeats; Keys follows the key.
+    #[test]
+    fn point_motion() {
+        let mut w = plugin();
+        let bps = 120.0 / 60.0 / 48000.0; // 120 bpm
+        let mut seq = Vec::new();
+        let mut last = 0;
+        for _ in 0..(48000 * 4) {
+            let pt = w.choose_point(PointMotion::Sequence, 1, 8, 0.25, bps);
+            if pt != last {
+                seq.push(pt);
+                last = pt;
+            }
+        }
+        // 4 s at 120 bpm = 8 beats = 32 sixteenths.
+        assert!((31..=33).contains(&seq.len()), "{} steps", seq.len());
+        assert!(seq.windows(2).all(|w| w[1] == w[0] % 8 + 1), "{seq:?}");
+
+        let mut prev = w.auto_point;
+        let mut seen = [false; 9];
+        for _ in 0..200 {
+            w.step_pos = 1.0;
+            let pt = w.choose_point(PointMotion::Random, 1, 8, 0.25, bps);
+            assert!((1..=8).contains(&pt) && pt != prev);
+            seen[pt as usize] = true;
+            prev = pt;
+        }
+        assert!(seen[1..].iter().all(|s| *s), "random never reached some points");
+
+        let s = w.settings();
+        w.note_on(62, 0.9, &s);
+        assert_eq!(w.choose_point(PointMotion::Keys, 1, 12, 1.0, bps), 62 % 12 + 1);
+        assert_eq!(w.choose_point(PointMotion::Manual, 5, 8, 1.0, bps), 5);
+        assert_eq!(w.choose_point(PointMotion::Manual, 30, 8, 1.0, bps), 8);
+    }
+
 }

@@ -2896,6 +2896,7 @@ dependencies = [
  "nih_plug_egui",
  "parking_lot",
  "rfd",
+ "serde",
 ]
 
 [[package]]
