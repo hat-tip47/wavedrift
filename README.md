@@ -5,6 +5,11 @@ through a sound, either a built-in source or your own sample, reading tiny
 pieces of it as they go. It's made for pads, soundscapes, basses, leads and
 keys.
 
+## Download
+
+Linux builds (CLAP and VST3) are on the [Releases page](../../releases).
+**Windows versions coming soon.**
+
 ## Features
 
 - **Sources**: five built-in sounds (Vowels, Glass, Swarm, Noise Wash, Grit), or
