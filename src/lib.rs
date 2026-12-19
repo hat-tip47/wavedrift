@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 mod builtins;
+#[cfg(target_os = "linux")]
 mod compat;
 mod editor;
 mod fx;
